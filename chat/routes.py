@@ -4,6 +4,7 @@ from functools import lru_cache
 import re
 import json
 import threading
+import time
 from urllib.parse import urlsplit
 from datetime import datetime, timedelta
 from flask import render_template, jsonify, session, request, redirect, url_for, send_from_directory, abort, make_response
@@ -18,6 +19,30 @@ from .permissions import member_rights
 from .management import chat_fields, join_managed_chat, message_reactions, register_chat_management
 
 CHAT_PART_SIZE = 24000
+CALL_TTL_SECONDS = 2 * 60 * 60
+_active_calls = {}
+_active_calls_lock = threading.Lock()
+
+
+def _register_call(channel, chat_id, user_id):
+    now = time.time()
+    with _active_calls_lock:
+        for key, value in list(_active_calls.items()):
+            if value.get("expires", 0) <= now:
+                _active_calls.pop(key, None)
+        _active_calls[channel] = {"chat_id": chat_id, "user_id": user_id, "expires": now + CALL_TTL_SECONDS}
+
+
+def _active_call(channel):
+    now = time.time()
+    with _active_calls_lock:
+        data = _active_calls.get(channel)
+        if not data:
+            return None
+        if data.get("expires", 0) <= now:
+            _active_calls.pop(channel, None)
+            return None
+        return dict(data)
 
 
 @lru_cache(maxsize=2)
@@ -365,9 +390,13 @@ def register_chat(app):
 
         if not chat_id or chat_id == 'null':
             return jsonify([])
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Некорректный чат"}), 400
 
         user_id = session["user_id"]
-        messages = chat_service.get_recent_messages(user_id, int(chat_id), last_id, first_id, request.args.get("around", 0, type=int))
+        messages = chat_service.get_recent_messages(user_id, chat_id, last_id, first_id, request.args.get("around", 0, type=int))
         reactions = message_reactions([item["id"] for item in messages if not item["is_deleted"]], user_id)
         for item in messages:
             item["reactions"] = reactions.get(item["id"], [])
@@ -383,7 +412,9 @@ def register_chat(app):
             sender_user = db.session.get(User, session["user_id"])
             if not (sender_user and getattr(sender_user, 'premium', False)):
                 return jsonify({"error": "premium_required"}), 403
-        data = request.json or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Некорректный запрос"}), 400
 
         _check_user = db.session.get(User, session["user_id"])
         if _check_user and _check_user.is_banned:
@@ -399,6 +430,8 @@ def register_chat(app):
         target_user_id = data.get("target_user_id")
         if not chat_id and target_user_id:
             chat_data = chat_service.get_or_create_personal_chat(session["user_id"], target_user_id)
+            if "error" in chat_data:
+                return jsonify(error=chat_data["error"]), 400
             chat_id = chat_data["chat_id"]
         sender = db.session.get(User, session["user_id"])
         content = data.get("content", "")
@@ -406,6 +439,8 @@ def register_chat(app):
         if not _can_forward(session["user_id"], data.get("forward_from")):
             return jsonify(error="Пересылка этого сообщения недоступна"), 403
         msg_type = data.get("msg_type", "text")
+        if msg_type not in ("text", "voice", "circle"):
+            return jsonify(error="Некорректный тип сообщения"), 400
 
         if settings and settings.anti67_enabled and content:
             from utils.profanity import check_anti67
@@ -439,7 +474,15 @@ def register_chat(app):
                 except Exception:
                     pass
 
-        return jsonify(result), 200 if "success" in result else 429 if "Слишком" in result.get("error", "") else 400
+        if "success" in result:
+            status = 200
+        elif "Слишком быстро" in result.get("error", ""):
+            status = 429
+        elif "заблокированы" in result.get("error", "") or result.get("error") == "blocked":
+            status = 403
+        else:
+            status = 400
+        return jsonify(result), status
 
     def _create_auto_report(user_id, chat_id, content, hit):
         from models.report import UserReport
@@ -550,13 +593,10 @@ def register_chat(app):
         safe = os.path.basename(filename)
         if not re.match(r'^[0-9a-f]{32}\.[a-z0-9]{1,10}$', safe):
             abort(400)
-        upload_root = os.path.realpath(FileService.UPLOAD_DIR)
-        fpath = os.path.realpath(os.path.join(upload_root, safe))
-        if os.path.commonpath([upload_root, fpath]) != upload_root:
-            abort(400)
-        if not os.path.isfile(fpath):
+        resolved = FileService.resolve_path(safe)
+        if not resolved:
             abort(404)
-        resp = send_from_directory(FileService.UPLOAD_DIR, safe)
+        resp = send_from_directory(os.path.dirname(resolved), safe)
         resp.headers['Cache-Control'] = 'private, max-age=31536000, immutable'
         resp.headers['X-Content-Type-Options'] = 'nosniff'
         return resp
@@ -602,49 +642,78 @@ def register_chat(app):
         target_user_id = request.form.get("target_user_id")
         caption = request.form.get("caption", "")
         upload_reply_to_id = request.form.get("reply_to_id")
+        try:
+            upload_reply_to_id = int(upload_reply_to_id) if upload_reply_to_id else None
+        except (TypeError, ValueError):
+            return jsonify(error="Некорректное сообщение для ответа"), 400
         if not _can_forward(session["user_id"], request.form.get("forward_from")):
             return jsonify(error="Пересылка этого вложения недоступна"), 403
         upload_msg_type = request.form.get("msg_type", "text")
+        if upload_msg_type not in ("text", "voice", "circle"):
+            return jsonify(error="Некорректный тип вложения"), 400
 
         if not chat_id and target_user_id:
-            chat_data = chat_service.get_or_create_personal_chat(session["user_id"], int(target_user_id))
+            chat_data = chat_service.get_or_create_personal_chat(session["user_id"], target_user_id)
+            if "error" in chat_data:
+                return jsonify(error=chat_data["error"]), 400
             chat_id = chat_data["chat_id"]
 
         if not chat_id:
             return jsonify({"error": "No chat"}), 400
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Некорректный чат"}), 400
 
         files = request.files.getlist("file")
         if not files:
             return jsonify({"error": "No file"}), 400
+        if len(files) > 10:
+            return jsonify({"error": "Можно прикрепить не более 10 файлов"}), 400
+
+        from sqlalchemy import func as _func
+        quota_bytes = max(1, int(getattr(Config, "USER_STORAGE_QUOTA_MB", 1024))) * 1024 * 1024
+        used_bytes = db.session.query(_func.coalesce(_func.sum(Message.file_size), 0)).filter(
+            Message.user_id == session["user_id"], Message.file_url.isnot(None), Message.is_deleted.is_(False)
+        ).scalar() or 0
 
         last_result = None
         send_error = None
+        quota_error = False
         for i, f in enumerate(files):
             file_data = FileService.save_file(f)
             if not file_data:
                 continue
+            if used_bytes + file_data.get("size", 0) > quota_bytes:
+                fname = urlsplit(file_data["url"]).path.rsplit("/", 1)[-1]
+                FileService.delete_file(fname)
+                quota_error = True
+                break
             cap = caption if i == 0 else ""
-            result = chat_service.post_message(session["user_id"], int(chat_id), cap, file_data=file_data,
-                                               reply_to_id=int(upload_reply_to_id) if upload_reply_to_id else None,
+            result = chat_service.post_message(session["user_id"], chat_id, cap, file_data=file_data,
+                                               reply_to_id=upload_reply_to_id if i == 0 else None,
                                                msg_type=upload_msg_type if i == 0 else 'text')
             if "success" in result:
-                result["chat_id"] = int(chat_id)
+                result["chat_id"] = chat_id
                 result["file"] = file_data
                 last_result = result
+                used_bytes += file_data.get("size", 0)
             else:
                 send_error = result.get("error")
-                try:
-                    os.unlink(os.path.join(FileService.UPLOAD_DIR, urlsplit(file_data["url"]).path.rsplit("/", 1)[-1]))
-                except OSError:
-                    pass
+                fname = urlsplit(file_data["url"]).path.rsplit("/", 1)[-1]
+                FileService.delete_file(fname)
 
         if last_result:
             sender = db.session.get(User, session["user_id"])
             if sender:
                 avatar = sender.avatar or f"https://ui-avatars.com/api/?name={sender.login}&background=random&color=fff&rounded=true&bold=true"
-                send_push_to_chat_members(int(chat_id), session["user_id"], sender.login, "📎 Файл", avatar)
+                send_push_to_chat_members(chat_id, session["user_id"], sender.login, "📎 Файл", avatar)
             return jsonify(last_result), 200
+        if quota_error:
+            return jsonify(error="Превышен лимит хранилища файлов"), 413
 
+        if send_error and "заблокированы" in send_error:
+            return jsonify(error=send_error), 403
         return jsonify(error=send_error or "Неподдерживаемый формат или файл больше 50 МБ. Для моделей подходят STL, STEP, STP, OBJ и 3MF."), 400
 
     @app.route("/api/users/search", methods=["GET"])
@@ -660,20 +729,21 @@ def register_chat(app):
         if "user_id" not in session:
             return jsonify({"error": "Unauthorized"}), 401
 
-        target_user_id = request.json.get("target_user_id")
+        payload = request.get_json(silent=True)
+        target_user_id = payload.get("target_user_id") if isinstance(payload, dict) else None
         if not target_user_id:
             return jsonify({"error": "Missing target"}), 400
 
         result = chat_service.get_or_create_personal_chat(session["user_id"], target_user_id)
-        return jsonify(result)
+        return jsonify(result), 200 if "chat_id" in result else 400
 
     @app.route("/api/chats", methods=["GET"])
     def get_chats_api():
         if "user_id" not in session:
             return jsonify({})
         uid = session["user_id"]
-        limit = request.args.get("limit", 25, type=int)
-        offset = request.args.get("offset", 0, type=int)
+        limit = max(1, min(request.args.get("limit", 25, type=int) or 25, 100))
+        offset = max(0, request.args.get("offset", 0, type=int) or 0)
         from sqlalchemy import func
         from models import Message as _Msg
         chat_ids_q = [p.chat_id for p in ChatParticipant.query.filter_by(user_id=uid).with_entities(ChatParticipant.chat_id).all()]
@@ -764,8 +834,16 @@ def register_chat(app):
 
         channel_name = request.args.get("channel")
         use_secondary = request.args.get("secondary") == "true"
-        if not channel_name:
+        if not channel_name or not isinstance(channel_name, str) or not re.fullmatch(r"call_[0-9a-f]{16}", channel_name):
             return jsonify({"error": "Channel name required"}), 400
+        call_info = _active_call(channel_name)
+        if not call_info:
+            return jsonify({"error": "Звонок не найден или уже завершён"}), 403
+        member = ChatParticipant.query.filter_by(
+            chat_id=call_info["chat_id"], user_id=session["user_id"], blocked=False
+        ).first()
+        if not member:
+            return jsonify({"error": "Нет доступа к звонку"}), 403
 
         agora_service = AgoraService()
         token = agora_service.generate_rtc_token(channel_name, session["user_id"], use_secondary=use_secondary)
@@ -795,25 +873,38 @@ def register_chat(app):
         if "user_id" not in session:
             return jsonify({"error": "Unauthorized"}), 401
 
-        data = request.json or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Некорректный запрос"}), 400
         target_user_id = data.get("target_user_id")
         chat_id = data.get("chat_id")
         use_secondary = data.get("secondary") == True
 
         if not target_user_id or not chat_id:
             return jsonify({"error": "Missing fields"}), 400
-
-        caller_participant = ChatParticipant.query.filter_by(user_id=session["user_id"], chat_id=int(chat_id)).first()
-        if caller_participant and caller_participant.blocked:
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid chat"}), 400
+        chat = db.session.get(Chat, chat_id)
+        if not chat:
+            return jsonify({"error": "Invalid chat"}), 404
+        caller_participant = ChatParticipant.query.filter_by(user_id=session["user_id"], chat_id=chat_id).first()
+        if not caller_participant:
+            return jsonify({"error": "Denied"}), 403
+        if caller_participant.blocked:
             return jsonify({"error": "blocked"}), 403
 
         caller = db.session.get(User, session["user_id"])
+        if not caller:
+            return jsonify({"error": "Unauthorized"}), 401
         agora_service = AgoraService()
 
         channel_name = f"call_{uuid.uuid4().hex[:16]}"
         token = agora_service.generate_rtc_token(channel_name, session["user_id"], use_secondary=use_secondary)
 
         caller_avatar = caller.avatar if getattr(caller, 'avatar', None) else f"https://ui-avatars.com/api/?name={caller.fio}&background=random&color=fff&rounded=true&bold=true"
+        caller_avatar = caller_avatar.replace("|", "%7C")
 
         call_url = f"/call?channel={channel_name}"
         if use_secondary:
@@ -821,10 +912,11 @@ def register_chat(app):
 
         invite_message = f"__CALL_INVITE__{channel_name}|{caller.login}|{caller_avatar}"
 
-        result = chat_service.post_message(session["user_id"], int(chat_id), invite_message)
+        result = chat_service.post_message(session["user_id"], chat_id, invite_message, allow_system=True)
 
         if "success" not in result:
             return jsonify({"error": "Failed to send invite"}), 500
+        _register_call(channel_name, chat_id, session["user_id"])
 
         return jsonify({
             "channel": channel_name,
@@ -866,15 +958,25 @@ def register_chat(app):
         if "user_id" not in session:
             return jsonify({"error": "Unauthorized"}), 401
 
-        data = request.json or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"error": "Некорректный запрос"}), 400
         chat_id = data.get("chat_id")
         participants = data.get("participants", [])
 
         if not chat_id or not participants:
             return jsonify({"error": "Missing data"}), 400
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Некорректный чат"}), 400
+        if not isinstance(participants, list) or len(participants) > 100 or any(type(user_id) is not int for user_id in participants):
+            return jsonify(error="Некорректный список участников"), 400
 
-        inviter_participant = ChatParticipant.query.filter_by(user_id=session["user_id"], chat_id=int(chat_id)).first()
-        if inviter_participant and inviter_participant.blocked:
+        inviter_participant = ChatParticipant.query.filter_by(user_id=session["user_id"], chat_id=chat_id).first()
+        if not inviter_participant:
+            return jsonify({"error": "Denied"}), 403
+        if inviter_participant.blocked:
             return jsonify({"error": "blocked"}), 403
 
         result = chat_service.invite_to_chat(chat_id, session["user_id"], participants)
@@ -1080,9 +1182,25 @@ def register_chat(app):
                         return jsonify(error="Не удалось прочитать фото. Выберите другой файл.", field="avatar"), 400
                     except OSError:
                         return jsonify(error="Не удалось сохранить фото. Попробуйте позже.", field="avatar"), 500
-                elif avatar_data.startswith("http") or avatar_data.startswith("/"):
-                    user.avatar = avatar_data
-                    changed = True
+                elif avatar_data:
+                    candidate = avatar_data.strip()
+                    valid = False
+                    if len(candidate) <= 500 and not any(c in candidate for c in '\"\'<>\\ \t\r\n'):
+                        if candidate.startswith("https://"):
+                            try:
+                                parsed = urlsplit(candidate)
+                                valid = bool(parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password)
+                            except ValueError:
+                                valid = False
+                        elif re.fullmatch(r"/api/files/[a-f0-9]{32}\.[a-z0-9]{1,10}\?sig=[a-f0-9]+", candidate):
+                            valid = True
+                        elif re.fullmatch(r"/static/[A-Za-z0-9_./-]+", candidate) and ".." not in candidate:
+                            valid = True
+                    if valid:
+                        user.avatar = candidate
+                        changed = True
+                    else:
+                        return jsonify(error="Некорректная ссылка на аватар.", field="avatar"), 400
 
         if changed:
             from sqlalchemy.exc import IntegrityError
@@ -1105,10 +1223,13 @@ def register_chat(app):
             if new_avatar_path and old_avatar:
                 old_name = re.fullmatch(r"/api/files/([a-f0-9]{32}\.[a-z0-9]{1,10})\?sig=[a-f0-9]+", old_avatar)
                 if old_name:
-                    try:
-                        os.remove(os.path.join(FileService.UPLOAD_DIR, old_name[1]))
-                    except OSError:
-                        pass
+                    still_used = (
+                        User.query.filter(User.avatar == old_avatar, User.id != user.id).first() or
+                        Chat.query.filter_by(avatar=old_avatar).first() or
+                        Message.query.filter_by(file_url=old_avatar).first()
+                    )
+                    if not still_used:
+                        FileService.delete_file(old_name[1])
 
         avatar_url = user.avatar if user.avatar else f"https://ui-avatars.com/api/?name={user.login}&background=random&color=fff&rounded=true&bold=true"
         return jsonify({"success": True, "avatar": avatar_url, "bio": user.bio or "", "fio": user.fio, "login": user.login,

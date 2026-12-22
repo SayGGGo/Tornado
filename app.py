@@ -4,7 +4,7 @@ import os
 try:
     import requests
     from bs4 import BeautifulSoup
-    from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file
+    from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_file, abort
     from werkzeug.security import generate_password_hash, check_password_hash
     from markupsafe import escape
 except ImportError as lib:
@@ -26,6 +26,10 @@ from spotify import register_spotify
 app = Flask(__name__)
 app.config.from_object(Config)
 app.config['SECRET_KEY'] = Config.SECRET_KEY
+app.config['SESSION_COOKIE_HTTPONLY'] = Config.SESSION_COOKIE_HTTPONLY
+app.config['SESSION_COOKIE_SAMESITE'] = Config.SESSION_COOKIE_SAMESITE
+app.config['SESSION_COOKIE_SECURE'] = Config.SESSION_COOKIE_SECURE or Config.TRUST_LOCAL_PROXY
+app.config['PERMANENT_SESSION_LIFETIME'] = Config.PERMANENT_SESSION_LIFETIME
 app.config['COMPRESS_ALGORITHM'] = 'gzip'
 app.config['COMPRESS_MIN_SIZE'] = 1024
 if Config.TRUST_LOCAL_PROXY:
@@ -64,11 +68,22 @@ with app.app_context():
                 db.session.commit()
         else:
             _pw = Config.ADMIN_PASSWORD
-            if not _pw:
-                _pw = ''.join(_secrets.choice(_string.ascii_letters + _string.digits) for _ in range(16))
-                print(f"\n[TORNADO] Учетка админа создана логин: admin; пароль: {_pw}\n", flush=True)
+            _generated = not _pw
+            if _generated:
+                _pw = ''.join(_secrets.choice(_string.ascii_letters + _string.digits) for _ in range(24))
             db.session.add(_Admin(username='admin', password_hash=_gph(_pw), role='root', is_active=True))
             db.session.commit()
+            if _generated:
+                try:
+                    _pw_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'instance')
+                    os.makedirs(_pw_dir, exist_ok=True)
+                    _pw_file = os.path.join(_pw_dir, 'initial_admin_password.txt')
+                    _fd = os.open(_pw_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(_fd, 'w', encoding='utf-8') as _fh:
+                        _fh.write(_pw)
+                    print('[TORNADO] Учетка admin создана; пароль записан в instance/initial_admin_password.txt (chmod 600)', flush=True)
+                except OSError:
+                    print('[TORNADO] Учетка admin создана, но файл с паролем записать не удалось', flush=True)
     except Exception as _e:
         print(f"[TORNADO] Admin seed error: {_e}", flush=True)
 register_bot_api(app)
@@ -93,9 +108,37 @@ def set_security_headers(response):
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     response.headers['Permissions-Policy'] = 'geolocation=(), payment=()'
-    if request.path.startswith('/static/'):
+    response.headers['X-Permitted-Cross-Domain-Policies'] = 'none'
+    response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    if request.path.startswith('/api/') or request.path.startswith(f'/{Config.ADMIN_SESSION_IND}'):
+        response.headers.setdefault('Cache-Control', 'no-store')
+    if request.path.startswith('/static/') and not request.path.lower().startswith('/static/uploads') and response.status_code in (200, 206, 304):
         response.headers['Cache-Control'] = 'public, max-age=86400'
     return response
+
+@app.before_request
+def block_legacy_uploads():
+    from urllib.parse import unquote
+    raw_path = unquote(request.path or '').replace('\\', '/')
+    normalized = os.path.normpath(raw_path).replace('\\', '/').lstrip('/')
+    if normalized == 'static/uploads' or normalized.startswith('static/uploads/'):
+        abort(404)
+
+@app.before_request
+def admin_csrf_origin_guard():
+    if request.method not in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        return None
+    if not request.path.startswith(f'/{Config.ADMIN_SESSION_IND}/'):
+        return None
+    if request.endpoint == 'admin_login':
+        return None
+    source = request.headers.get('Origin') or request.headers.get('Referer')
+    if source:
+        from urllib.parse import urlsplit
+        if urlsplit(source).netloc != request.host:
+            return jsonify({'error': 'Cross-site request blocked'}), 403
+    return None
+
 
 @app.before_request
 def anti_ddos():

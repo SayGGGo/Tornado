@@ -48,7 +48,9 @@ def register_auth(app):
 
     @app.route("/api/register", methods=["POST"])
     def register():
-        result = auth_service.register_user(request.json or {})
+        payload = request.get_json(silent=True)
+        data = payload if isinstance(payload, dict) else {}
+        result = auth_service.register_user(data)
         if not result["success"]:
             return jsonify(result), 400 if result.get("message") == "Пустой запрос" else 200
         return jsonify(result)
@@ -59,12 +61,13 @@ def register_auth(app):
             return redirect(url_for("chat"))
 
         if request.method == "POST":
-            data = request.json or {}
+            payload = request.get_json(silent=True)
+            data = payload if isinstance(payload, dict) else {}
             next_url = request.args.get("next")
             if next_url:
                 data["next"] = next_url
 
-            result = auth_service.login_user(data)
+            result = auth_service.login_user(data, request.remote_addr or "")
             return jsonify(result)
 
         provider, site_key = CaptchaManager.get_active_provider()
@@ -81,12 +84,20 @@ def register_auth(app):
 
     @app.route("/api/start_auth", methods=["GET", "POST"])
     def start_auth():
-        data = request.json if request.is_json else request.args
-        name = data.get("name", "Unknown App")
-        logo = data.get("logo", "")
-        info = str(data.get("info", "123"))
+        data = request.get_json(silent=True) if request.is_json else request.args
+        data = data if isinstance(data, dict) else {}
+        name = str(data.get("name", "Unknown App"))[:120]
+        logo = str(data.get("logo", ""))[:500]
+        info = str(data.get("info", "123"))[:20]
+        client_secret = str(data.get("client_secret", "") or "")
+        trusted_ide = bool(
+            name == "TORNADO for IDE" and Config.IDE_CLIENT_SECRET and
+            secrets.compare_digest(client_secret.encode("utf-8"), str(Config.IDE_CLIENT_SECRET).encode("utf-8"))
+        )
 
-        token = connect_service.create_auth_request(name, logo, info)
+        token = connect_service.create_auth_request(name, logo, info, trusted_ide=trusted_ide)
+        if not token:
+            return jsonify({"success": False, "message": "Слишком много запросов авторизации"}), 429
         return jsonify({
             "success": True,
             "token": token,
@@ -131,8 +142,10 @@ def register_auth(app):
 
         user_id = session["user_id"]
         req = connect_service.get_request(token)
+        if not req or req.get("status") != "pending":
+            return jsonify({"success": False}), 400
 
-        if req and req.get("name") == "TORNADO for IDE":
+        if req and req.get("trusted_ide") is True:
             # print("IDE found")
             user = db.session.get(User, user_id)
             if user:

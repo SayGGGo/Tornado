@@ -10,11 +10,30 @@ from sqlalchemy import or_
 import os, json, time
 
 
+def _api_request():
+    return request.path.startswith(f"/{Config.ADMIN_SESSION_IND}/api/") or request.path.startswith("/api/")
+
+
+def _client_ip():
+    remote = request.remote_addr or "unknown"
+    if remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return (request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For", "").split(",")[0].strip() or remote)
+    return remote
+
+
+def _is_direct_local_request():
+    if request.headers.get("CF-Connecting-IP") or request.headers.get("X-Forwarded-For"):
+        return False
+    return (request.remote_addr or "") in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
 def admin_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
         admin_id = session.get("admin_id")
         if not admin_id:
+            if _api_request():
+                return jsonify({"error": "Unauthorized"}), 401
             return redirect(url_for("admin_login", next=request.url))
 
         try: admin = db.session.get(Admin, int(admin_id))
@@ -22,6 +41,8 @@ def admin_required(f):
 
         if not admin or not admin.is_active:
             session.pop("admin_id", None)
+            if _api_request():
+                return jsonify({"error": "Unauthorized"}), 401
             return redirect(url_for("admin_login"))
 
         return f(*args, **kwargs)
@@ -33,7 +54,7 @@ def root_required(f):
         admin_id = session.get("admin_id")
         try: admin = db.session.get(Admin, int(admin_id)) if admin_id else None
         except: admin = None
-        if not admin or admin.role != 'root':
+        if not admin or not admin.is_active or admin.role != 'root':
             return jsonify({"error": "Root access required"}), 403
         return f(*args, **kwargs)
     return decorated_function
@@ -76,7 +97,8 @@ def register_admin(app):
             return redirect(url_for("admin_dashboard"))
 
         if request.method == "POST":
-            data = request.json or {}
+            payload = request.get_json(silent=True)
+            data = payload if isinstance(payload, dict) else {}
             username = data.get("username")
             password = data.get("password")
             captcha_token = data.get("captcha_token")
@@ -87,11 +109,12 @@ def register_admin(app):
             if not SecurityManager.verify_captcha(captcha_payload):
                 return jsonify({"success": False, "message": "Капча не решена"}), 403
 
-            result = auth_service.authenticate(username, password)
+            result = auth_service.authenticate(username, password, _client_ip())
+            status_code = int(result.pop("status", 200) or 200)
             if result.get("success"):
                 session.permanent = True
                 session["admin_id"] = result["admin_id"]
-            return jsonify(result)
+            return jsonify(result), status_code
 
         provider, site_key = CaptchaManager.get_active_provider()
         return render_template(
@@ -119,8 +142,8 @@ def register_admin(app):
     @admin_required
     def admin_users_api():
         from models import User
-        page = request.args.get('page', 1, type=int)
-        q = request.args.get('q', '').strip()
+        page = max(1, request.args.get('page', 1, type=int) or 1)
+        q = request.args.get('q', '').strip()[:100]
         per_page = 20
         query = User.query
         if q:
@@ -180,6 +203,8 @@ def register_admin(app):
     @admin_required
     @root_required
     def admin_get_env():
+        if not _is_direct_local_request():
+            return jsonify({"error": "Доступно только с локального хоста"}), 403
         env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
         if not os.path.exists(env_path):
             return jsonify({"content": "", "exists": False})
@@ -194,8 +219,13 @@ def register_admin(app):
     @admin_required
     @root_required
     def admin_save_env():
-        data = request.json or {}
+        if not _is_direct_local_request():
+            return jsonify({"error": "Доступно только с локального хоста"}), 403
+        payload = request.get_json(silent=True)
+        data = payload if isinstance(payload, dict) else {}
         content = data.get("content", "")
+        if not isinstance(content, str) or len(content) > 100000:
+            return jsonify({"error": "Некорректное содержимое .env"}), 400
         env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
         try:
             with open(env_path, "w", encoding="utf-8") as f:
@@ -225,17 +255,25 @@ def register_admin(app):
     def admin_create_admin():
         from werkzeug.security import generate_password_hash
         data = request.json or {}
-        username = (data.get("username") or "").strip()
-        password = (data.get("password") or "").strip()
-        role = (data.get("role") or "admin").strip()
+        data = request.get_json(silent=True)
+        data = data if isinstance(data, dict) else {}
+        username = str(data.get("username") or "").strip()
+        password = str(data.get("password") or "").strip()
+        role = str(data.get("role") or "admin").strip()
         permissions = data.get("permissions", [])
 
         if not username or not password:
             return jsonify({"error": "Логин и пароль обязательны"}), 400
+        if len(username) > 50 or not all(ch.isalnum() or ch in "_-.@" for ch in username):
+            return jsonify({"error": "Некорректный логин"}), 400
+        if len(password) < 12 or not any(ch.isdigit() for ch in password) or not any(ch.isalpha() for ch in password):
+            return jsonify({"error": "Пароль должен быть не менее 12 символов и содержать буквы и цифры"}), 400
         if Admin.query.filter_by(username=username).first():
             return jsonify({"error": "Пользователь уже существует"}), 409
-        if role == 'root':
-            return jsonify({"error": "Нельзя создать root через API"}), 403
+        if role == 'root' or role not in ('admin', 'moderator', 'support'):
+            return jsonify({"error": "Недопустимая роль"}), 403
+        if not isinstance(permissions, list) or len(permissions) > 50:
+            permissions = []
 
         a = Admin(
             username=username,

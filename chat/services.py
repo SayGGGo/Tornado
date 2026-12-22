@@ -1,6 +1,7 @@
 import logging
 import html
 import json
+import re
 from datetime import datetime
 import base64
 import os
@@ -12,7 +13,7 @@ import time as _time
 from collections import defaultdict
 from markupsafe import escape
 from models import Message, Chat, ChatParticipant, db, User
-from sqlalchemy import or_
+from sqlalchemy import or_, func
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -22,15 +23,80 @@ from models.public_handle import CHAT_HANDLE_KINDS, PublicHandle, reserve_handle
 from .permissions import member_rights, has_right
 from agora_token_builder import RtcTokenBuilder
 from werkzeug.utils import secure_filename
+from urllib.parse import urlsplit
 import time
 
 MODEL_EXTENSIONS = {'stl', 'stp', 'step', 'obj', '3mf'}
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'mp4', 'webm', 'mp3', 'ogg', 'wav', 'pdf', 'doc', 'docx', 'zip', 'rar', 'txt', 'csv', 'xls', 'xlsx'} | MODEL_EXTENSIONS
 MAX_FILE_SIZE = 50 * 1024 * 1024
+MAX_MESSAGE_LENGTH = 10000
+MAX_REPLY_MARKUP_BYTES = 8192
+MAX_INVITE_PARTICIPANTS = 100
+ALLOWED_MSG_TYPES = {'text', 'voice', 'circle', 'bot_callback'}
 IMAGE_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 VIDEO_EXTENSIONS = {'mp4', 'webm'}
 AUDIO_EXTENSIONS = {'mp3', 'ogg', 'wav'}
 SYSTEM_PREFIXES = ('__CALL_INVITE__', '__CHATLINK__')
+FORBIDDEN_SYSTEM_PREFIXES = ('__CALL_INVITE__', '__CALL_INVOKE__')
+
+
+def validate_reply_markup(markup):
+    if markup is None:
+        return True
+    if not isinstance(markup, dict):
+        return False
+    try:
+        raw = json.dumps(markup, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return False
+    if len(raw.encode('utf-8')) > MAX_REPLY_MARKUP_BYTES:
+        return False
+    rows = markup.get('inline_keyboard')
+    if rows is None:
+        return True
+    if not isinstance(rows, list) or len(rows) > 10:
+        return False
+    total = 0
+    for row in rows:
+        if not isinstance(row, list) or len(row) > 8:
+            return False
+        for button in row:
+            if not isinstance(button, dict):
+                return False
+            text = button.get('text')
+            if not isinstance(text, str) or not 1 <= len(text) <= 100:
+                return False
+            if button.get('url') is not None:
+                url = button.get('url')
+                if not isinstance(url, str) or not 1 <= len(url) <= 2048:
+                    return False
+                if any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+                    return False
+                try:
+                    parsed = urlsplit(url)
+                except ValueError:
+                    return False
+                if parsed.scheme.lower() not in ('http', 'https') or not parsed.hostname or parsed.username or parsed.password:
+                    return False
+            if button.get('callback_data') is not None:
+                callback_data = button.get('callback_data')
+                if isinstance(callback_data, (int, float)) and not isinstance(callback_data, bool):
+                    callback_data = str(callback_data)
+                if not isinstance(callback_data, str) or len(callback_data.encode('utf-8')) > 256:
+                    return False
+            total += 1
+            if total > 40:
+                return False
+    return True
+
+
+def user_is_banned(user):
+    if not user or not getattr(user, 'is_banned', False):
+        return False
+    expires = getattr(user, 'ban_expires', None)
+    if expires and expires < datetime.utcnow():
+        return False
+    return True
 
 
 class FloodControl:
@@ -157,7 +223,9 @@ class EncryptionService:
 
 
 class FileService:
-    UPLOAD_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'static', 'uploads')
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    UPLOAD_DIR = os.getenv("TORNADO_UPLOAD_DIR") or os.path.join(_root, 'instance', 'uploads')
+    LEGACY_UPLOAD_DIR = os.path.join(_root, 'static', 'uploads')
 
     @staticmethod
     def allowed_file(filename):
@@ -179,6 +247,32 @@ class FileService:
     def generate_safe_name(filename):
         ext = filename.rsplit('.', 1)[1].lower() if '.' in filename else 'bin'
         return f"{uuid.uuid4().hex}.{ext}"
+
+    @classmethod
+    def resolve_path(cls, filename):
+        safe = os.path.basename(filename or '')
+        if not safe or not re.fullmatch(r'[0-9a-f]{32}\.[a-z0-9]{1,10}', safe):
+            return None
+        for directory in (cls.UPLOAD_DIR, cls.LEGACY_UPLOAD_DIR):
+            candidate = os.path.realpath(os.path.join(directory, safe))
+            if os.path.commonpath([os.path.realpath(directory), candidate]) == os.path.realpath(directory) and os.path.isfile(candidate):
+                return candidate
+        return None
+
+    @classmethod
+    def delete_file(cls, filename):
+        safe = os.path.basename(filename or '')
+        if not safe or not re.fullmatch(r'[0-9a-f]{32}\.[a-z0-9]{1,10}', safe):
+            return False
+        for directory in (cls.UPLOAD_DIR, cls.LEGACY_UPLOAD_DIR):
+            candidate = os.path.realpath(os.path.join(directory, safe))
+            if os.path.commonpath([os.path.realpath(directory), candidate]) == os.path.realpath(directory) and os.path.isfile(candidate):
+                try:
+                    os.remove(candidate)
+                    return True
+                except OSError:
+                    return False
+        return False
 
     @staticmethod
     def sign_filename(filename):
@@ -434,7 +528,9 @@ class ChatService:
             reply_preview = None
             if getattr(msg, 'reply_to_id', None) and msg.reply_to:
                 rt = msg.reply_to
-                if rt.is_deleted or rt.id <= (membership.history_after_id or 0):
+                if rt.chat_id != msg.chat_id:
+                    reply_preview = None
+                elif rt.is_deleted or rt.id <= (membership.history_after_id or 0):
                     reply_preview = {"id": rt.id, "login": rt.author.login, "text": "Сообщение удалено", "file_url": None, "msg_type": "text"}
                 else:
                     rt_text = html.unescape(self.crypto.decrypt_for_user(rt.content, curr_user.private_key, (rt.user_id != user_id)))
@@ -460,9 +556,55 @@ class ChatService:
                 })
         return result
 
-    def post_message(self, user_id, chat_id, content, file_data=None, reply_to_id=None, msg_type='text', reply_markup=None):
+    def post_message(self, user_id, chat_id, content, file_data=None, reply_to_id=None, msg_type='text', reply_markup=None, allow_system=False, allow_bot_callback=False):
         if not chat_id: return {"error": "Empty"}
         if not content and not file_data: return {"error": "Empty"}
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return {"error": "Invalid chat"}
+        if not isinstance(msg_type, str) or msg_type not in ALLOWED_MSG_TYPES:
+            return {"error": "Invalid message type"}
+        if msg_type == "bot_callback" and not allow_bot_callback:
+            return {"error": "Denied"}
+
+        sender_user = db.session.get(User, user_id)
+        if not sender_user:
+            return {"error": "Denied"}
+        if user_is_banned(sender_user):
+            return {"error": "Вы заблокированы"}
+        if sender_user.is_banned and sender_user.ban_expires and sender_user.ban_expires < datetime.utcnow():
+            sender_user.is_banned = False
+            sender_user.ban_reason = None
+            sender_user.ban_expires = None
+            db.session.commit()
+
+        content_str = str(content).strip() if content else ""
+        if file_data:
+            content_str = content_str or file_data.get("name", "файл")
+        if len(content_str) > MAX_MESSAGE_LENGTH:
+            return {"error": "Слишком длинное сообщение"}
+        if not allow_system and msg_type != "bot_callback":
+            if content_str.startswith(FORBIDDEN_SYSTEM_PREFIXES):
+                return {"error": "Denied"}
+            if content_str.startswith("__CHATLINK__") and not re.fullmatch(r"__CHATLINK__\d+", content_str):
+                return {"error": "Denied"}
+
+        reply_to_obj = None
+        if reply_to_id not in (None, ""):
+            try:
+                reply_to_id = int(reply_to_id)
+            except (TypeError, ValueError):
+                return {"error": "Сообщение для ответа не найдено"}
+            reply_to_obj = db.session.get(Message, reply_to_id)
+            if not reply_to_obj or reply_to_obj.chat_id != chat_id or reply_to_obj.is_deleted:
+                return {"error": "Сообщение для ответа не найдено"}
+        else:
+            reply_to_id = None
+
+        if reply_markup is not None and not validate_reply_markup(reply_markup):
+            return {"error": "Invalid reply_markup"}
+        reply_markup_json = json.dumps(reply_markup, ensure_ascii=False) if reply_markup else None
 
         limiter = callback_flood_control if msg_type == "bot_callback" else flood_control
         if not limiter.check(user_id):
@@ -471,8 +613,7 @@ class ChatService:
         from models.server import Settings
         settings = Settings.query.first()
         if settings and settings.premium_only_messaging:
-            sender_user = db.session.get(User, user_id)
-            if not (sender_user and getattr(sender_user, 'premium', False)):
+            if not getattr(sender_user, 'premium', False):
                 return {"error": "premium_required"}
 
         participant = ChatParticipant.query.filter_by(user_id=user_id, chat_id=chat_id).first()
@@ -484,26 +625,21 @@ class ChatService:
 
         chat = db.session.get(Chat, chat_id)
         if chat and chat.personal:
-            sender_user = db.session.get(User, user_id)
             other_participant = next((p for p in chat.participants if p.user_id != user_id), None)
             if other_participant:
                 if other_participant.blocked:
                     return {"error": "Снимите блокировку, чтобы снова писать."}
                 recipient = db.session.get(User, other_participant.user_id)
                 if recipient and getattr(recipient, 'premium_only_inbox', False):
-                    if not (sender_user and getattr(sender_user, 'premium', False)):
+                    if not getattr(sender_user, 'premium', False):
                         return {"error": "premium_required"}
         if chat and chat.chat_type == 'channel' and 'post' not in member_rights(chat, participant):
-            is_admin = participant.role in ('owner', 'admin')
-            if not is_admin:
-                return {"error": "Только администраторы канала могут отправлять сообщения"}
+            return {"error": "Только администраторы канала могут отправлять сообщения"}
 
         parts = ChatParticipant.query.filter_by(chat_id=chat_id).all()
-        pub_pems = [p.user.public_key for p in parts if p.user.public_key]
-
-        content_str = str(content).strip() if content else ""
-        if file_data:
-            content_str = content_str or file_data.get("name", "файл")
+        pub_pems = [p.user.public_key for p in parts if p.user and p.user.public_key]
+        if not pub_pems:
+            return {"error": "Denied"}
 
         chunks = [content_str[i:i + 2048] for i in range(0, len(content_str), 2048)]
 
@@ -513,8 +649,8 @@ class ChatService:
             encrypted = self.crypto.encrypt_for_multiple(safe_chunk, pub_pems)
             new_msg = Message(user_id=user_id, chat_id=chat_id, content=encrypted)
             new_msg.msg_type = msg_type or 'text'
-            if idx == 0 and reply_markup:
-                new_msg.reply_markup = json.dumps(reply_markup, ensure_ascii=False)
+            if idx == 0 and reply_markup_json:
+                new_msg.reply_markup = reply_markup_json
             if reply_to_id and idx == 0:
                 new_msg.reply_to_id = reply_to_id
             if idx == 0 and file_data:
@@ -529,7 +665,7 @@ class ChatService:
         db.session.commit()
         if msg_type == "bot_callback":
             for part in parts:
-                if part.user.is_bot and part.user_id != user_id:
+                if part.user and part.user.is_bot and part.user_id != user_id:
                     notify_user(part.user_id)
         else:
             notify_chat_users(chat_id)
@@ -542,22 +678,35 @@ class ChatService:
         if msg.user_id != user_id:
             return {"error": "Denied"}
         participant = ChatParticipant.query.filter_by(user_id=user_id, chat_id=msg.chat_id).first()
-        if participant and participant.blocked:
+        if not participant:
+            return {"error": "Denied"}
+        if participant.blocked:
             return {"error": "blocked"}
         if msg.is_deleted:
             return {"error": "Deleted"}
-        if not new_content or not new_content.strip():
+        if not isinstance(new_content, str):
+            new_content = str(new_content) if new_content is not None else ""
+        new_content = new_content.strip()
+        if not new_content:
             return {"error": "Empty"}
+        if len(new_content) > MAX_MESSAGE_LENGTH:
+            return {"error": "Слишком длинное сообщение"}
+        if new_content.startswith((*SYSTEM_PREFIXES, *FORBIDDEN_SYSTEM_PREFIXES)):
+            return {"error": "Denied"}
+        if replace_markup and markup is not None and not validate_reply_markup(markup):
+            return {"error": "Invalid reply_markup"}
 
         decrypted = self.crypto.decrypt_for_user(msg.content, db.session.get(User, user_id).private_key, False)
-        for prefix in SYSTEM_PREFIXES:
+        for prefix in (*SYSTEM_PREFIXES, *FORBIDDEN_SYSTEM_PREFIXES):
             if decrypted.startswith(prefix):
                 return {"error": "Denied"}
 
         parts = ChatParticipant.query.filter_by(chat_id=msg.chat_id).all()
-        pub_pems = [p.user.public_key for p in parts if p.user.public_key]
+        pub_pems = [p.user.public_key for p in parts if p.user and p.user.public_key]
+        if not pub_pems:
+            return {"error": "Denied"}
 
-        safe_content = escape(new_content.strip())
+        safe_content = escape(new_content)
         encrypted = self.crypto.encrypt_for_multiple(safe_content, pub_pems)
         msg.content = encrypted
         msg.is_edited = True
@@ -587,14 +736,9 @@ class ChatService:
             return {"error": "Denied"}
 
         if msg.file_url:
-            try:
-                fname = msg.file_url.split('/api/files/')[-1].split('?')[0] if '/api/files/' in msg.file_url else ''
-                if fname:
-                    file_path = os.path.join(FileService.UPLOAD_DIR, fname)
-                    if os.path.exists(file_path):
-                        os.remove(file_path)
-            except Exception:
-                pass
+            match = re.search(r'/api/files/([0-9a-f]{32}\.[a-z0-9]{1,10})(?:\?|$)', msg.file_url)
+            if match:
+                FileService.delete_file(match.group(1))
 
         msg.is_deleted = True
         msg.file_url = None
@@ -632,6 +776,12 @@ class ChatService:
                 for u, handle in users.order_by(User.fio).limit(40).all()]
 
     def get_or_create_personal_chat(self, user1_id, user2_id):
+        try:
+            user1_id, user2_id = int(user1_id), int(user2_id)
+        except (TypeError, ValueError):
+            return {"error": "Invalid user"}
+        if user1_id == user2_id or not db.session.get(User, user1_id) or not db.session.get(User, user2_id):
+            return {"error": "Invalid user"}
         c1 = [p.chat_id for p in ChatParticipant.query.filter_by(user_id=user1_id).all()]
         c2 = [p.chat_id for p in ChatParticipant.query.filter_by(user_id=user2_id).all()]
         common = set(c1).intersection(c2)
@@ -666,7 +816,7 @@ class ChatService:
 
         new_chat = Chat(personal=False, name=name, owner_id=owner_id,
                         chat_type=chat_type if chat_type in ('group', 'channel') else 'group',
-                        description=description, visibility="private" if chat_type == "channel" else "public",
+                        description=description, visibility="private",
                         invite_token=token_urlsafe(24))
         db.session.add(new_chat)
         db.session.flush()
@@ -683,19 +833,42 @@ class ChatService:
         return {"chat_id": new_chat.id, "success": True}
 
     def invite_to_chat(self, chat_id, inviter_id, participant_ids):
+        try:
+            chat_id = int(chat_id)
+        except (TypeError, ValueError):
+            return {"error": "Invalid chat"}
         chat = db.session.get(Chat, chat_id)
         if not chat or chat.personal:
             return {"error": "Invalid chat"}
+        if not isinstance(participant_ids, list) or len(participant_ids) > MAX_INVITE_PARTICIPANTS:
+            return {"error": "Некорректный список участников"}
+        clean_ids = []
+        for uid in participant_ids:
+            if type(uid) is not int or uid <= 0:
+                return {"error": "Некорректный список участников"}
+            if uid != inviter_id and uid not in clean_ids:
+                clean_ids.append(uid)
 
         inviter_p = ChatParticipant.query.filter_by(user_id=inviter_id, chat_id=chat_id).first()
         if not inviter_p or "invite" not in member_rights(chat, inviter_p):
             return {"error": "Denied"}
 
+        users = {u.id: u for u in User.query.filter(User.id.in_(clean_ids)).all()} if clean_ids else {}
+        if clean_ids and not users:
+            return {"error": "Участники не найдены"}
+        cutoff = db.session.query(func.coalesce(func.max(Message.id), 0)).filter(Message.chat_id == chat_id).scalar() or 0
+        private_group = chat.chat_type != "channel" and (chat.visibility or "public") != "public"
         added_count = 0
-        for uid in participant_ids:
+        for uid in clean_ids:
+            user = users.get(uid)
+            if not user:
+                continue
             existing = ChatParticipant.query.filter_by(user_id=uid, chat_id=chat_id).first()
             if not existing:
-                db.session.add(ChatParticipant(user_id=uid, chat_id=chat_id, role="member"))
+                new_participant = ChatParticipant(user_id=uid, chat_id=chat_id, role="member")
+                if getattr(user, 'is_bot', False) or private_group:
+                    new_participant.history_after_id = cutoff
+                db.session.add(new_participant)
                 added_count += 1
 
         db.session.commit()
@@ -711,6 +884,8 @@ class ChatService:
         participants = []
         for p in chat.participants:
             user = p.user
+            if not user:
+                continue
             avatar = user.avatar if getattr(user, 'avatar',
                                             None) else f"https://ui-avatars.com/api/?name={user.login}&background=random&color=fff&rounded=true&bold=true"
             participants.append({

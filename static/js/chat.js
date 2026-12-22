@@ -387,8 +387,9 @@ document.addEventListener('DOMContentLoaded', function () {
             if (!msg || seenCallInvites.has(msg.id)) return;
             var content = msg.content || '';
             if (content.startsWith('__CALL_INVITE__') && msg.sender !== me) {
-                seenCallInvites.add(msg.id);
                 var parts = content.replace('__CALL_INVITE__', '').split('|');
+                if (!/^call_[0-9a-f]{16}$/.test(parts[0] || '')) return;
+                seenCallInvites.add(msg.id);
                 window.islandEmit('island:call:incoming', {
                     name: parts[1] || 'Входящий',
                     avatar: parts[2] || '',
@@ -579,7 +580,9 @@ function startChatWithUser(userId, userName) {
 function parseCallInvite(content) {
     if (!content || !content.startsWith('__CALL_INVITE__')) return null;
     const parts = content.split('|');
-    return { channel: parts[0].replace('__CALL_INVITE__', ''), callerName: parts[1] || 'Пользователь', callerAvatar: parts[2] || '' };
+    const channel = parts[0].replace('__CALL_INVITE__', '');
+    if (!/^call_[0-9a-f]{16}$/.test(channel)) return null;
+    return { channel, callerName: parts[1] || 'Пользователь', callerAvatar: parts[2] || '' };
 }
 function createCallCard(callData, isOwn) {
     const card = document.createElement('a');
@@ -678,6 +681,7 @@ function appendBotKeyboard(messageElement, message) {
         row.forEach((item) => {
             if (!item || typeof item.text !== 'string') return;
             if (item.url) {
+                if (!/^https?:\/\//i.test(String(item.url))) return;
                 const link = document.createElement('a');
                 link.className = 'bot-keyboard-button';
                 link.href = item.url;
@@ -772,7 +776,7 @@ function createMessageElement(msg, animate = false) {
         msgDiv.addEventListener('contextmenu', onMsgContextMenu);
         return msgDiv;
     }
-    if (msg.content && msg.content.startsWith('__CHATLINK__')) {
+    if (msg.content && /^__CHATLINK__\d+$/.test(msg.content)) {
         const linkChatId = msg.content.replace('__CHATLINK__', '');
         msgDiv.innerHTML = isOwn ? '' : `<div class="msg-author">${escHtml(msg.login)}</div>`;
         const metaDiv = document.createElement('div');
