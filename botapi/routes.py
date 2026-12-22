@@ -30,7 +30,13 @@ def register_bot_api(app):
                               "avatar": user.avatar or "", "active": bool(item.active), "token_hint": item.token[-6:],
                               "chat_id": dm.id if dm else None})
             return jsonify({"ok": True, "result": items})
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "description": "Некорректный запрос"}), 400
+        import os as _os
+        max_bots = max(1, int(_os.getenv("MAX_BOTS_PER_USER", "20")))
+        if BotToken.query.filter_by(owner_id=owner_id).count() >= max_bots:
+            return jsonify({"ok": False, "description": "Достигнут лимит ботов"}), 400
         name = str(data.get("name", "")).strip()
         if not name or len(name) > 150:
             return jsonify({"ok": False, "description": "Имя бота должно содержать от 1 до 150 символов"}), 400
@@ -74,7 +80,9 @@ def register_bot_api(app):
             item.active = False
             db.session.commit()
             return jsonify({"ok": True, "result": True})
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "description": "Некорректный запрос"}), 400
         user = item.user
         if "name" in data:
             name = str(data.get("name", "")).strip()
@@ -83,7 +91,7 @@ def register_bot_api(app):
             user.fio = name
         if "avatar" in data:
             avatar = str(data.get("avatar", "")).strip()
-            if avatar and not (avatar.startswith("https://") or avatar.startswith("/static/")):
+            if avatar and (len(avatar) > 500 or any(c in avatar for c in '\"\'<>\\ \t\r\n') or not (avatar.startswith("https://") or (avatar.startswith("/static/") and ".." not in avatar))):
                 return jsonify({"ok": False, "description": "avatar must be HTTPS or a /static/ path"}), 400
             user.avatar = avatar or None
         db.session.commit()
@@ -125,7 +133,9 @@ def register_bot_api(app):
     @app.route('/api/bot/callback', methods=['POST'])
     def bot_callback():
         user_id = session.get("user_id")
-        data = request.get_json(silent=True) or {}
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "description": "Некорректный запрос"}), 400
         try:
             chat_id = int(data.get("chat_id", 0))
             message_id = int(data.get("message_id", 0))
@@ -146,7 +156,7 @@ def register_bot_api(app):
         callback_data = str(data.get("data", ""))
         if callback_data not in values:
             return jsonify({"ok": False, "description": "unknown callback data"}), 400
-        result = ChatService().post_message(user_id, chat_id, callback_data, reply_to_id=message_id, msg_type="bot_callback")
+        result = ChatService().post_message(user_id, chat_id, callback_data, reply_to_id=message_id, msg_type="bot_callback", allow_bot_callback=True)
         if "error" in result:
             return jsonify({"ok": False, "description": str(result["error"])}), 400
         return jsonify({"ok": True})

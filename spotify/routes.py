@@ -1,5 +1,7 @@
 import requests
 import time
+import secrets
+from urllib.parse import urlencode
 from flask import redirect, request, session, jsonify, url_for
 from config import Config, logger
 from models import db, User
@@ -9,22 +11,31 @@ def register_spotify(app):
     def spotify_login():
         if "user_id" not in session:
             return redirect(url_for("auth_login"))
-        
-        scope = "user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-recently-played"
-        auth_url = (
-            f"https://accounts.spotify.com/authorize?response_type=code"
-            f"&client_id={Config.SPOTIFY_CLIENT_ID}"
-            f"&scope={scope}"
-            f"&redirect_uri={Config.SPOTIFY_REDIRECT_URI}"
-        )
+
+        state = secrets.token_urlsafe(24)
+        session["spotify_oauth_state"] = state
+        auth_url = "https://accounts.spotify.com/authorize?" + urlencode({
+            "response_type": "code",
+            "client_id": Config.SPOTIFY_CLIENT_ID,
+            "scope": "user-read-currently-playing user-read-playback-state user-modify-playback-state user-read-recently-played",
+            "redirect_uri": Config.SPOTIFY_REDIRECT_URI,
+            "state": state,
+        })
         return redirect(auth_url)
 
     @app.route("/spotify/callback")
     def spotify_callback():
+        user_id = session.get("user_id")
+        if not user_id:
+            return "Error: login required", 401
+        state = request.args.get("state", "")
+        expected_state = session.pop("spotify_oauth_state", "")
+        if not state or not expected_state or not secrets.compare_digest(state, expected_state):
+            return "Error: invalid state", 400
         code = request.args.get("code")
         if not code:
             return "Error: No code provided", 400
-        
+
         response = requests.post(
             "https://accounts.spotify.com/api/token",
             data={
@@ -36,12 +47,14 @@ def register_spotify(app):
             },
             timeout=10
         )
-        
-        token_data = response.json()
-        if "access_token" not in token_data:
-            return f"Error: {token_data.get('error_description', 'Failed to get token')}", 400
-            
-        user_id = session.get("user_id")
+
+        try:
+            token_data = response.json()
+        except ValueError:
+            token_data = {}
+        if not isinstance(token_data, dict) or "access_token" not in token_data:
+            return jsonify({"error": "Failed to get token"}), 400
+
         user = db.session.get(User, user_id)
         if user:
             user.spotify_token = token_data["access_token"]
@@ -49,7 +62,7 @@ def register_spotify(app):
             user.spotify_token_expires = int(time.time()) + token_data["expires_in"]
             user.spotify_enabled = True
             db.session.commit()
-            
+
         return redirect("/")
 
     def refresh_spotify_token(user):
@@ -152,7 +165,10 @@ def register_spotify(app):
         if not user or not user.spotify_token:
             return jsonify({"ok": False, "error": "Not connected"})
             
-        action = request.json.get("action")
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"ok": False, "error": "Invalid request"}), 400
+        action = payload.get("action")
         headers = {"Authorization": f"Bearer {user.spotify_token}"}
         
         try:
@@ -176,7 +192,10 @@ def register_spotify(app):
         if not user_id:
             return jsonify({"ok": False}), 401
         
-        enabled = request.json.get("enabled", False)
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict) or type(payload.get("enabled", False)) is not bool:
+            return jsonify({"ok": False, "error": "Invalid request"}), 400
+        enabled = payload.get("enabled", False)
         user = db.session.get(User, user_id)
         if user:
             user.spotify_enabled = enabled

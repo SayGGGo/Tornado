@@ -657,7 +657,7 @@ function buildMiniUsersTable(users) {
   document.getElementById('mini-users-tbody').innerHTML = users.map(u => `
     <tr>
       <td><div class="u-row-main">
-        <img class="u-avatar" src="${u.avatar}" onerror="this.src='https://ui-avatars.com/api/?name=${encodeURIComponent(u.login)}&background=random&color=fff&rounded=true'" alt="">
+        <img class="u-avatar" src="${escH(u.avatar)}" onerror="this.src='https://ui-avatars.com/api/?name=${encodeURIComponent(u.login)}&background=random&color=fff&rounded=true'" alt="">
         ${escH(u.login)}
       </div></td>
       <td>${u.premium ? '<span class="u-badge premium">Premium</span>' : '<span style="color:var(--text-muted);font-size:12px;">—</span>'}</td>
@@ -690,7 +690,7 @@ async function loadUsers(page, q) {
   tbody.innerHTML = d.users.map(u => `
     <tr>
       <td><div class="u-row-main">
-        <img class="u-avatar" src="${u.avatar}" onerror="this.src='https://ui-avatars.com/api/?name=${encodeURIComponent(u.login)}&background=random&color=fff&rounded=true'" alt="">
+        <img class="u-avatar" src="${escH(u.avatar)}" onerror="this.src='https://ui-avatars.com/api/?name=${encodeURIComponent(u.login)}&background=random&color=fff&rounded=true'" alt="">
         <div>
           <div>${escH(u.login)}</div>
           <div class="u-fio">${escH(u.fio)}</div>
@@ -880,7 +880,7 @@ function initAdminManagement() {
           <div class="admin-avatar">${escH(a.username[0].toUpperCase())}</div>
           <div>
             <div class="admin-name">${escH(a.username)}</div>
-            <div class="admin-meta">${escH(a.role)} · ${a.last_login || 'не входил'} · ${a.permissions?.join(', ') || 'нет прав'}</div>
+            <div class="admin-meta">${escH(a.role)} · ${escH(a.last_login || 'не входил')} · ${escH((a.permissions || []).join(', ') || 'нет прав')}</div>
           </div>
         </div>
         <div class="admin-actions">
@@ -971,7 +971,7 @@ async function loadStats() {
 
 function escH(s) {
   if (!s) return '';
-  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 async function openUserModal(uid) {
@@ -1109,7 +1109,7 @@ async function loadReports(page, status) {
         </div>
         ${rp.threat_level ? (threatLabels[rp.threat_level] || '') : ''}
         ${rp.is_auto ? '<span class="u-badge threat-badge auto-badge">Авто</span>' : ''}
-        <span style="font-size:10px;color:var(--text-muted);white-space:nowrap;">${statusMap[rp.status] || rp.status}</span>
+        <span style="font-size:10px;color:var(--text-muted);white-space:nowrap;">${statusMap[rp.status] || escH(rp.status)}</span>
       </div>
       <div class="rep-reason">${escH(rp.reason)}${word}</div>
       ${ctx ? `<div class="rep-ctx"><div class="rep-ctx-header">История — 5 сообщений</div>${ctx}</div>` : ''}

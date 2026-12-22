@@ -50,7 +50,12 @@ def join_managed_chat(chat_id, user_id, token):
             db.session.commit()
             notify_chat_users(chat_id)
         return {"success": True, "pending": True}
-    db.session.add(ChatParticipant(chat_id=chat_id, user_id=user_id))
+    new_participant = ChatParticipant(chat_id=chat_id, user_id=user_id)
+    if chat.chat_type != "channel" and (chat.visibility or "public") != "public":
+        new_participant.history_after_id = db.session.query(func.coalesce(func.max(Message.id), 0)).filter(
+            Message.chat_id == chat_id
+        ).scalar() or 0
+    db.session.add(new_participant)
     db.session.commit()
     notify_chat_users(chat_id)
     return {"success": True}
@@ -275,7 +280,12 @@ def register_chat_management(app):
         pending = db.session.get(ChatJoinRequest, (chat_id, target_id))
         if pending:
             if data["accept"] and not ChatParticipant.query.filter_by(chat_id=chat_id, user_id=target_id).first():
-                db.session.add(ChatParticipant(chat_id=chat_id, user_id=target_id))
+                new_participant = ChatParticipant(chat_id=chat_id, user_id=target_id)
+                if chat.chat_type != "channel" and (chat.visibility or "public") != "public":
+                    new_participant.history_after_id = db.session.query(func.coalesce(func.max(Message.id), 0)).filter(
+                        Message.chat_id == chat_id
+                    ).scalar() or 0
+                db.session.add(new_participant)
             db.session.delete(pending)
             db.session.commit()
             notify_chat_users(chat_id)

@@ -1,5 +1,6 @@
 import os
-import hashlib
+import secrets
+from datetime import timedelta
 
 try:
     from dotenv import load_dotenv
@@ -8,14 +9,43 @@ except ImportError:
     pass
 
 
+def _load_or_create_secret() -> str:
+    """Return SECRET_KEY from env or a persistent random key (never a fixed default)."""
+    env_secret = os.getenv("SECRET_KEY")
+    if env_secret:
+        return env_secret
+    secret_file = os.getenv("TORNADO_SECRET_FILE") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "instance", ".session_secret"
+    )
+    try:
+        os.makedirs(os.path.dirname(secret_file), exist_ok=True)
+        if os.path.exists(secret_file):
+            stored = open(secret_file, encoding="ascii").read().strip()
+            if len(stored) >= 64:
+                return stored
+        value = secrets.token_hex(32)
+        fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as fh:
+            fh.write(value)
+        return value
+    except OSError:
+        return secrets.token_hex(32)
+
+
 class Config:
-    _secret = os.getenv("SECRET_KEY")
-    SECRET_KEY = _secret if _secret else hashlib.sha256(b"tornado-default-dev-key").hexdigest()
+    SECRET_KEY = _load_or_create_secret()
     SQLALCHEMY_DATABASE_URI = os.getenv("DATABASE_URL", "sqlite:///tornado.db")
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    MAX_CONTENT_LENGTH = int(os.getenv("MAX_CONTENT_LENGTH", str(64 * 1024 * 1024)))
+    USER_STORAGE_QUOTA_MB = int(os.getenv("USER_STORAGE_QUOTA_MB", "1024"))
     TRUST_LOCAL_PROXY = os.getenv("TRUST_LOCAL_PROXY") == "1"
     SESSION_COOKIE_PATH = os.getenv("TORNADO_COOKIE_PATH", "/")
     SESSION_COOKIE_NAME = os.getenv("TORNADO_COOKIE_NAME", "session")
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = os.getenv("TORNADO_COOKIE_SAMESITE", "Lax")
+    SESSION_COOKIE_SECURE = os.getenv("TORNADO_COOKIE_SECURE", "1" if os.getenv("TRUST_LOCAL_PROXY") == "1" else "0") == "1"
+    PERMANENT_SESSION_LIFETIME = timedelta(hours=int(os.getenv("ADMIN_SESSION_HOURS", "8")))
+    IDE_CLIENT_SECRET = os.getenv("IDE_CLIENT_SECRET")
 
     TURNSTILE_SECRET = os.getenv("TURNSTILE_SECRET", "0")
     TURNSTILE_SITEKEY = os.getenv("TURNSTILE_SITEKEY", "0")

@@ -1,8 +1,10 @@
 from datetime import datetime
+import secrets
 from flask import jsonify, request, render_template, send_file, session, Response, send_from_directory
 from openpyxl.styles.builtins import output
 from config import logger, Config
 from models import db, User
+from flask import session as _session
 from utils import get_randomization, verify_key
 import random
 from models.codes import CodeQu
@@ -88,27 +90,42 @@ def register_system(app):
     def icon():
         return send_file("static/icons/favicon.ico")
 
+    def _current_user():
+        if "user_id" not in _session:
+            return None
+        try:
+            return db.session.get(User, int(_session["user_id"]))
+        except (TypeError, ValueError):
+            return None
+
+    def _ide_user(token):
+        if not isinstance(token, str) or not 16 <= len(token) <= 200:
+            return None
+        return User.query.filter_by(ide_token=token).first()
+
     @app.route("/api/user/ide_status", methods=["GET"])
     def ide_status():
         user_id = request.args.get("user_id", "").strip()
-        if not user_id:
-            return jsonify({"ok": False, "error": "Неверный user_id"}), 400
-
-        user = User.query.filter_by(id=user_id).first()
-        if not user:
-            return jsonify({"ok": False, "error": "Неверный user_id"}), 400
-
+        token = request.args.get("token", "").strip()
+        user = _current_user() or (_ide_user(token) if token else None)
+        if not user or (user_id and user_id != str(user.id)):
+            return jsonify({"ok": False, "error": "Требуется авторизация"}), 403
         return jsonify({"ok": True, "ide_connected": bool(user.ide_connected)})
 
     @app.route("/api/code/run", methods=["POST", "GET"])
     def code_run():
-        user_id = request.args.get("user_id", "").strip()
+        token = (request.args.get("ide_token") or "").strip()
+        user = _current_user() or (_ide_user(token) if token else None)
+        if not user:
+            return jsonify({"ok": False, "error": "Требуется авторизация"}), 401
         code = request.args.get("code", "").strip()
+        if not code or len(code) > 200000:
+            return jsonify({"ok": False, "error": "Некорректный код"}), 400
 
-        if CodeQu.query.filter_by(user_id=user_id, output="___PENDING___").count() > 5:
-            return jsonify({"ok": False, "error": "Превышено количество активных запросов"})
+        if CodeQu.query.filter_by(user_id=user.id, output="___PENDING___").count() > 5:
+            return jsonify({"ok": False, "error": "Превышено количество активных запросов"}), 429
 
-        entry = CodeQu(user_id=user_id, code=code, output="___PENDING___")
+        entry = CodeQu(user_id=user.id, code=code, output="___PENDING___")
         db.session.add(entry)
         db.session.commit()
 
@@ -116,14 +133,17 @@ def register_system(app):
 
     @app.route("/api/code/status", methods=["GET"])
     def code_status():
+        token = (request.args.get("ide_token") or "").strip()
+        user = _current_user() or (_ide_user(token) if token else None)
+        if not user:
+            return jsonify({"ok": False, "error": "Требуется авторизация"}), 401
         entry_id = request.args.get("id", type=int)
         if not entry_id:
             return jsonify({"ok": False, "error": "id не введен"}), 400
 
         entry = db.session.get(CodeQu, entry_id)
-        if not entry:
+        if not entry or entry.user_id != user.id:
             return jsonify({"ok": False, "error": "Не найдено"}), 404
-
         return jsonify({"ok": True, "output": entry.output})
 
     @app.route("/api/code/complete", methods=["POST", "GET"])
@@ -135,6 +155,10 @@ def register_system(app):
         output = data.get("output", "")
         if isinstance(output, str):
             output = output.strip()
+            if len(output) > 200000:
+                return jsonify({"ok": False, "error": "Слишком большой вывод"}), 413
+        else:
+            return jsonify({"ok": False, "error": "Некорректный вывод"}), 400
 
         if not entry_id or not ide_token:
             return jsonify({"ok": False, "error": "id или ide_token не введен"}), 400
@@ -143,7 +167,7 @@ def register_system(app):
         if not entry:
             return jsonify({"ok": False, "error": "Не найдено"}), 404
 
-        if not entry.user or entry.user.ide_token != ide_token:
+        if not entry.user or not entry.user.ide_token or not secrets.compare_digest(entry.user.ide_token, ide_token):
             return jsonify({"ok": False, "error": "Неверный токен"}), 403
 
         entry.output = output

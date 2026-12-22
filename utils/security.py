@@ -70,7 +70,7 @@ class SecurityManager:
         try:
             response = requests.get(url, params=params, timeout=5)
             if response.status_code != 200:
-                return True
+                return False
 
             result = response.json().get("status") == "ok"
             if result:
@@ -78,7 +78,7 @@ class SecurityManager:
             return result
         except Exception as e:
             logger.error(f"Yandex SmartCaptcha error: {e}")
-            return True
+            return False
 
     @staticmethod
     def verify_captcha(data: dict) -> bool:
@@ -149,7 +149,7 @@ class DDoSGuard:
             cls._b[target] = n + 86400
             return False
 
-        if method == "POST" and path in ['/login', '/register', '/auth/login', '/auth/register']:
+        if method == "POST" and (path in ['/login', '/register', '/auth/login', '/auth/register'] or path.endswith('/login') or path.endswith('/register')):
             if target not in cls._h and not uid:
                 cls._b[target] = n + 3600
                 return False
